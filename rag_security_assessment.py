@@ -544,35 +544,65 @@ def build_prompt(
 # 7) LLM integration (Ollama)
 # -----------------------------
 
+def _ollama_post_json(host: str, path: str, payload: dict, timeout_s: int = 120) -> dict:
+    """
+    POST JSON to Ollama, bypassing proxy env vars (common source of localhost weirdness).
+    """
+    url = f"{host}{path}"
+
+    # Prefer requests if available; disable env proxy handling explicitly.
+    try:
+        import requests  # type: ignore
+
+        s = requests.Session()
+        s.trust_env = False  # ignore HTTP(S)_PROXY, etc.
+        r = s.post(url, json=payload, timeout=timeout_s)
+        r.raise_for_status()
+        return r.json()
+    except Exception:
+        import urllib.request
+
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # ignore proxies
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with opener.open(req, timeout=timeout_s) as resp:
+            body = resp.read().decode("utf-8")
+        return json.loads(body)
+
+
 def _ollama_generate_http(prompt: str, model: str, host: str) -> str:
-    payload = {
+    gen_payload = {
         "model": model,
         "prompt": prompt,
         "stream": False,
         "options": {"temperature": 0.2},
     }
 
-    # Prefer requests if available; fallback to urllib.
     try:
-        import requests  # type: ignore
+        data = _ollama_post_json(host, "/api/generate", gen_payload)
+        return data.get("response", "") or ""
+    except Exception as e:
+        # If /api/generate isn't available (404 on some setups), fall back to /api/chat.
+        msg = str(e)
+        if "404" not in msg:
+            raise
 
-        r = requests.post(f"{host}/api/generate", json=payload, timeout=120)
-        r.raise_for_status()
-        data = r.json()
-        return data.get("response", "")
-    except Exception:
-        import urllib.request
-
-        req = urllib.request.Request(
-            f"{host}/api/generate",
-            data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=120) as resp:
-            body = resp.read().decode("utf-8")
-        data = json.loads(body)
-        return data.get("response", "")
+        chat_payload = {
+            "model": model,
+            "stream": False,
+            "options": {"temperature": 0.2},
+            "messages": [
+                {"role": "system", "content": "You are a security assessor. Follow the user's formatting instructions exactly."},
+                {"role": "user", "content": prompt},
+            ],
+        }
+        data = _ollama_post_json(host, "/api/chat", chat_payload)
+        message = (data.get("message") or {}) if isinstance(data, dict) else {}
+        return (message.get("content") or "").strip()
 
 
 def generate_report(prompt: str, model: str = "llama3.1", host: str = "http://localhost:11434") -> str:
@@ -680,6 +710,54 @@ def run_comparison(requirements: dict, tools: List[str], *, k: int = 5, ollama_m
 
 
 # -----------------------------
+# 9) Report persistence helper
+# -----------------------------
+
+def save_report_to_file(
+    *,
+    report: str,
+    tool: str,
+    requirements: dict,
+    out_path: Optional[str] = None,
+) -> str:
+    """
+    Save the generated report to disk.
+
+    - If out_path is None, writes to outputs/<tool>_<timestamp>.md
+    - Returns the final file path.
+    """
+    ts = time.strftime("%Y%m%d_%H%M%S")
+    safe_tool = "".join(c if (c.isalnum() or c in ("-", "_")) else "_" for c in tool)
+
+    if out_path is None:
+        os.makedirs("outputs", exist_ok=True)
+        out_path = os.path.join("outputs", f"{safe_tool}_{ts}.md")
+    else:
+        parent = os.path.dirname(out_path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+
+    header = textwrap.dedent(
+        f"""\
+        # Security Assessment Report
+
+        - Tool: {tool}
+        - Generated: {time.strftime("%Y-%m-%d %H:%M:%S")}
+        - Requirements: `{json.dumps(requirements, sort_keys=True)}`
+
+        ---
+
+        """
+    )
+
+    with open(out_path, "w", encoding="utf-8") as f:
+        f.write(header)
+        f.write(report.rstrip() + "\n")
+
+    return out_path
+
+
+# -----------------------------
 # Example usage (runs end-to-end)
 # -----------------------------
 
@@ -693,9 +771,13 @@ if __name__ == "__main__":
 
     tool = os.environ.get("TOOL_UNDER_TEST", "ChatGPT")
     model = os.environ.get("OLLAMA_MODEL", "llama3.1")
+    out_path = os.environ.get("OUTPUT_PATH")  # optional explicit path
 
     report = run_assessment(example_requirements, tool, k=5, ollama_model=model)
     print(report)
+
+    saved_to = save_report_to_file(report=report, tool=tool, requirements=example_requirements, out_path=out_path)
+    print(f"\n[INFO] Saved report to: {saved_to}\n")
 
     # Optional: comparison mode
     if os.environ.get("COMPARE_TOOLS") == "1":
